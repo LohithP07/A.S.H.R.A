@@ -34,7 +34,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import build
 from fastapi import FastAPI, Request
@@ -90,6 +90,13 @@ from .tools import Permission, ToolRegistry, build_default_registry, parse_permi
 VERSION = "0.9.0"
 MAX_BODY_BYTES = 64 * 1024
 BLOCKED_NAMES = {"config.json", ".env", ".git"}
+
+# Loopback-only service: reject every other Host header.  "testserver" is the
+# Starlette TestClient default; it is a single-label name that cannot be
+# registered as a public domain, so it adds no rebinding surface.
+ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "testserver"})
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+TRUSTED_FETCH_SITES = frozenset({"same-origin", "none"})
 
 logger = logging.getLogger("ashra.api")
 
@@ -186,6 +193,28 @@ class MemoryForget(BaseModel):
 # ---------------------------------------------------------------------------
 def _error(status: int, code: str, detail: str) -> JSONResponse:
     return JSONResponse({"error": code, "detail": detail}, status_code=status)
+
+
+def _hostname(value: str | None) -> str:
+    """Return the lower-case hostname from a Host header or URL authority."""
+    if not value:
+        return ""
+    try:
+        return (urlsplit(f"//{value.strip()}").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _origin_allowed(origin: str) -> bool:
+    """Allow only http(s) origins on this machine (or the test client)."""
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and _hostname(parsed.netloc) in ALLOWED_HOSTS
+    )
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -402,6 +431,25 @@ def create_app(
     async def request_context(request: Request, call_next):
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
         request.state.request_id = request_id
+
+        # DNS rebinding: a page on an attacker domain that resolves to
+        # 127.0.0.1 still sends that domain in Host, so only accept our own.
+        if _hostname(request.headers.get("host")) not in ALLOWED_HOSTS:
+            return _error(400, "invalid_host", "Invalid Host header.")
+
+        # Browsers attach Origin to cross-origin writes and Sec-Fetch-Site to
+        # every request.  A loopback caller (CLI, tests) sends neither.
+        if request.method in UNSAFE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None and not _origin_allowed(origin):
+                return _error(403, "forbidden_origin", "Cross-origin request rejected.")
+            fetch_site = request.headers.get("sec-fetch-site")
+            if (
+                fetch_site is not None
+                and fetch_site.strip().lower() not in TRUSTED_FETCH_SITES
+            ):
+                return _error(403, "forbidden_origin", "Cross-site request rejected.")
+
         path = unquote(request.url.path)
         parts = [part for part in path.split("/") if part]
         if any(part.lower() in BLOCKED_NAMES for part in parts):

@@ -4,41 +4,62 @@ The package is intentionally kept separate from the viewer and from any one
 model provider.  That keeps the notes, retrieval, conversation memory, tool
 registry, orchestrator, connectors, and model transport independently
 replaceable.
+
+Exports are loaded on first use (PEP 562) so ``import ashra`` stays cheap and
+``python -m ashra.<module>`` does not find the module already loaded.
 """
 
-from .agents import (
-    SPAWN_TOOL_NAME,
-    AgentRegistry,
-    AgentResult,
-    AgentSpec,
-    SubagentRunner,
-    build_default_agents,
-    build_spawn_tool,
-)
-from .chat import ChatResult, ChatService
-from .config import AppConfig, load_config
-from .connectors import (
-    Capabilities,
-    Capability,
-    Connector,
-    ConnectorHealth,
-    ConnectorRegistry,
-    IngestResult,
-    PollResult,
-    Record,
-    ReplayConnector,
-    Source,
-)
-from .credentials import CredentialVault, MemoryVault, get_vault
-from .db import Database, SQLiteSessionStore
-from .errors import BrainError, ConfigError, NotConfiguredError, ProviderError
-from .integrations import IntegrationConfig, IntegrationManager, load_integrations
-from .ollama import OllamaProvider, local_health
-from .orchestrator import Orchestrator, OrchestratorResult
-from .router import LANE_CLOUD, LANE_LOCAL, LANE_REFUSAL, LaneRouter, Route
-from .tools import Permission, ToolRegistry, build_default_registry
+from importlib import import_module
 
 __version__ = "0.8.0"
+
+_LAZY_EXPORTS = {
+    "SPAWN_TOOL_NAME": ".agents",
+    "AgentRegistry": ".agents",
+    "AgentResult": ".agents",
+    "AgentSpec": ".agents",
+    "SubagentRunner": ".agents",
+    "build_default_agents": ".agents",
+    "build_spawn_tool": ".agents",
+    "ChatResult": ".chat",
+    "ChatService": ".chat",
+    "AppConfig": ".config",
+    "load_config": ".config",
+    "Capabilities": ".connectors",
+    "Capability": ".connectors",
+    "Connector": ".connectors",
+    "ConnectorHealth": ".connectors",
+    "ConnectorRegistry": ".connectors",
+    "IngestResult": ".connectors",
+    "PollResult": ".connectors",
+    "Record": ".connectors",
+    "ReplayConnector": ".connectors",
+    "Source": ".connectors",
+    "CredentialVault": ".credentials",
+    "MemoryVault": ".credentials",
+    "get_vault": ".credentials",
+    "Database": ".db",
+    "SQLiteSessionStore": ".db",
+    "BrainError": ".errors",
+    "ConfigError": ".errors",
+    "NotConfiguredError": ".errors",
+    "ProviderError": ".errors",
+    "IntegrationConfig": ".integrations",
+    "IntegrationManager": ".integrations",
+    "load_integrations": ".integrations",
+    "OllamaProvider": ".ollama",
+    "local_health": ".ollama",
+    "Orchestrator": ".orchestrator",
+    "OrchestratorResult": ".orchestrator",
+    "LANE_CLOUD": ".router",
+    "LANE_LOCAL": ".router",
+    "LANE_REFUSAL": ".router",
+    "LaneRouter": ".router",
+    "Route": ".router",
+    "Permission": ".tools",
+    "ToolRegistry": ".tools",
+    "build_default_registry": ".tools",
+}
 
 __all__ = [
     "AgentRegistry",
@@ -87,3 +108,13 @@ __all__ = [
     "load_integrations",
     "local_health",
 ]
+
+
+def __getattr__(name: str) -> object:
+    """Import an export on first use and cache it on the module."""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name, __name__), name)
+    globals()[name] = value
+    return value

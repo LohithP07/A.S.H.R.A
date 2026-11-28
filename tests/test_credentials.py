@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from ashra.credentials import (
     MemoryVault,
@@ -103,6 +105,18 @@ class FactoryTests(unittest.TestCase):
         else:
             with self.assertRaises(CredentialError):
                 WindowsCredentialVault()
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_python_m_does_not_warn_about_a_double_import(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "ashra.credentials", "--help"],
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("RuntimeWarning", result.stderr)
 
 
 if __name__ == "__main__":

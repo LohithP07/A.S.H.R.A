@@ -27,7 +27,6 @@ data/
 
 # Agent working memory and local plans - not published
 .agent/
-AGENTS.md
 
 # PRDs and planning documents - not published
 docs/prd/

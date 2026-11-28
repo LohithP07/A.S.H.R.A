@@ -24,3 +24,10 @@ data/
 *.db
 *.db-shm
 *.db-wal
+
+# Agent working memory and local plans - not published
+.agent/
+
+# PRDs and planning documents - not published
+docs/prd/
+IMPLEMENTATION_PLAN.md

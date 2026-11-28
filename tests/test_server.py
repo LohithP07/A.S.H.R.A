@@ -104,6 +104,68 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("api_key", payload)
 
     # ------------------------------------------------------------------
+    # loopback request validation (F-01)
+    # ------------------------------------------------------------------
+    def test_foreign_host_header_is_rejected(self) -> None:
+        response = self.client.get("/health", headers={"host": "evil.example"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "invalid_host")
+
+    def test_loopback_hosts_with_ports_are_allowed(self) -> None:
+        for host in ("127.0.0.1:4700", "localhost:4700", "testserver"):
+            with self.subTest(host=host):
+                response = self.client.get("/health", headers={"host": host})
+                self.assertEqual(response.status_code, 200)
+
+    def test_cross_origin_write_is_rejected(self) -> None:
+        response = self.client.post(
+            "/chat",
+            json={"question": "hello"},
+            headers={"origin": "http://evil.example"},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"], "forbidden_origin")
+
+    def test_null_origin_write_is_rejected(self) -> None:
+        response = self.client.post(
+            "/chat",
+            json={"question": "hello"},
+            headers={"origin": "null"},
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_same_origin_write_is_allowed(self) -> None:
+        response = self.client.post(
+            "/chat",
+            json={"question": "hello"},
+            headers={"origin": "http://testserver"},
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_cross_site_fetch_metadata_is_rejected(self) -> None:
+        response = self.client.post(
+            "/chat",
+            json={"question": "hello"},
+            headers={"sec-fetch-site": "cross-site"},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"], "forbidden_origin")
+
+    def test_same_origin_fetch_metadata_is_allowed(self) -> None:
+        response = self.client.post(
+            "/chat",
+            json={"question": "hello"},
+            headers={"sec-fetch-site": "same-origin"},
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_cross_origin_read_is_allowed(self) -> None:
+        # Reads are safe from rebinding only because Host is validated above;
+        # no CORS headers are sent, so another origin cannot read the body.
+        response = self.client.get("/health", headers={"origin": "http://evil.example"})
+        self.assertEqual(response.status_code, 200)
+
+    # ------------------------------------------------------------------
     # chat
     # ------------------------------------------------------------------
     def test_malformed_json_is_rejected(self) -> None:

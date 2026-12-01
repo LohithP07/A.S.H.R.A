@@ -116,7 +116,7 @@ class WriteSelectionTests(unittest.TestCase):
         raw = {
             "provider": "ollama",
             "model": "qwen3.5:2b-q4_K_M",
-            "api_key": "do-not-lose-me",
+            "credential_ref": "ashra/test",
             "chat": {"model": "local", "note": "keep this"},
             "privacy": {"allow_cloud_for": ["public"]},
             "connectors": {"gmail": {"enabled": True}},
@@ -128,7 +128,7 @@ class WriteSelectionTests(unittest.TestCase):
         saved = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["chat"]["model"], "cloud")
         self.assertEqual(saved["chat"]["note"], "keep this")
-        self.assertEqual(saved["api_key"], "do-not-lose-me")
+        self.assertEqual(saved["credential_ref"], "ashra/test")
         self.assertEqual(saved["privacy"], raw["privacy"])
         self.assertEqual(saved["connectors"], raw["connectors"])
         self.assertEqual(saved["provider"], "ollama")

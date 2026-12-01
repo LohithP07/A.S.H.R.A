@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
+from . import __version__
 from .agents import (
     SPAWN_TOOL_NAME,
     AgentRegistry,
@@ -87,7 +88,7 @@ from .router import LANE_CLOUD, LANE_LOCAL
 from .sessions import SESSION_RE
 from .tools import Permission, ToolRegistry, build_default_registry, parse_permission
 
-VERSION = "0.9.0"
+VERSION = __version__
 MAX_BODY_BYTES = 64 * 1024
 BLOCKED_NAMES = {"config.json", ".env", ".git"}
 
@@ -219,6 +220,85 @@ def _origin_allowed(origin: str) -> bool:
 def _sse(event: dict[str, Any]) -> str:
     name = str(event.get("event", "message"))
     return f"event: {name}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+class BodyLimitMiddleware:
+    """Enforce the request-body cap while streaming, including chunked bodies."""
+
+    def __init__(self, app: Any, max_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max(1, int(max_bytes))
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+        if (
+            scope.get("method") in {"GET", "HEAD", "OPTIONS"}
+            and "transfer-encoding" not in headers
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        transfer_encoding = headers.get("transfer-encoding", "").lower()
+        content_length = headers.get("content-length")
+        if content_length is not None and "chunked" not in transfer_encoding:
+            try:
+                length = int(content_length)
+            except ValueError:
+                length = 0
+            if length <= self.max_bytes:
+                await self.app(scope, receive, send)
+                return
+            response = JSONResponse(
+                {"error": "payload_too_large", "detail": "Payload is too large."},
+                status_code=413,
+            )
+            await response(scope, receive, send)
+            return
+
+        # No Content-Length: a chunked or streamed body.  Buffer only up to the
+        # cap, then replay it to the application as one request message.
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return
+            if message.get("type") != "http.request":
+                continue
+            body.extend(message.get("body", b""))
+            if len(body) > self.max_bytes:
+                response = JSONResponse(
+                    {
+                        "error": "payload_too_large",
+                        "detail": "Payload is too large.",
+                    },
+                    status_code=413,
+                )
+                await response(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        replayed = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {
+                    "type": "http.request",
+                    "body": bytes(body),
+                    "more_body": False,
+                }
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 def _error_code(exc: Exception) -> str:
@@ -422,6 +502,7 @@ def create_app(
     # Compress large static assets and JSON.  Event streams are excluded by
     # Starlette's default content-type filter, so SSE still flushes per token.
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_BODY_BYTES)
 
     # ------------------------------------------------------------------
     # middleware
@@ -475,6 +556,22 @@ def create_app(
         else:
             response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if path != "/api/docs":
+            # Swagger UI is a local developer surface that loads its own CDN
+            # bundle and inline bootstrap; the product pages use this policy.
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self'; "
+                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                "font-src 'self' https://fonts.gstatic.com; "
+                "img-src 'self' data:; "
+                "connect-src 'self'; "
+                "frame-ancestors 'none'; "
+                "base-uri 'none'; "
+                "form-action 'self'"
+            )
         logger.info("%s %s -> %s [%s]", request.method, path, response.status_code, request_id)
         return response
 
@@ -790,6 +887,8 @@ def create_app(
                         item.get("id") for item in plain.proposals
                     ],
                 }
+                if plain.truncated:
+                    payload["truncated"] = True
         except Exception as exc:
             db.record_audit(
                 "chat",

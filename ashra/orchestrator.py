@@ -31,6 +31,7 @@ from .chat import (
     ChatService,
     Prepared,
     _chunks,
+    _reserved_chars,
     build_system_prompt,
 )
 from .config import load_config
@@ -58,6 +59,7 @@ class OrchestratorResult:
     status: str = "ok"
     lane: str = ""
     proposal_ids: tuple[str, ...] = ()
+    truncated: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -76,6 +78,8 @@ class OrchestratorResult:
             payload["pending_approval"] = self.pending
         if self.proposal_ids:
             payload["memories_proposed"] = list(self.proposal_ids)
+        if self.truncated:
+            payload["truncated"] = True
         return payload
 
 
@@ -141,10 +145,13 @@ class Orchestrator:
         nodes = [item.note.id for item in prepared.matches]
         yield {"event": "sources", "sources": sources, "nodes": nodes}
 
+        prompt_meta: dict[str, Any] = {}
         system = build_system_prompt(
             prepared.matches,
             prepared.config,
             prepared.memories,
+            meta=prompt_meta,
+            reserved_chars=_reserved_chars(prepared.history, prepared.question),
         )
         route = self.chat.route_for(prepared)
 
@@ -179,6 +186,9 @@ class Orchestrator:
             granted,
             lane=route.lane,
             model=lane_model,
+            truncated=bool(
+                prompt_meta.get("truncated") or prepared.history_truncated
+            ),
         )
         provider = self.chat.provider_for(prepared.config, route.lane)
 
@@ -337,15 +347,15 @@ class Orchestrator:
         if expected_hash != self.database.arguments_hash(call.arguments):
             raise ValueError("That approval does not match the pending arguments.")
 
+        config = load_config(self.chat.config_path)
+        lane = str(state.get("lane") or LANE_LOCAL)
+        provider = self.chat.provider_for(config, lane)
+
         decided = self.database.decide_approval(approval_id, approve=True)
         if decided is None:
             raise ValueError("That approval was already decided.")
         record_decision()
         state["approval_id"] = approval_id
-
-        config = load_config(self.chat.config_path)
-        lane = str(state.get("lane") or LANE_LOCAL)
-        provider = self.chat.provider_for(config, lane)
 
         yield {
             "event": "start",
@@ -397,6 +407,7 @@ class Orchestrator:
         *,
         lane: str = LANE_LOCAL,
         model: str = "",
+        truncated: bool = False,
     ) -> dict[str, Any]:
         messages: list[dict[str, Any]] = list(prepared.history) + [
             {"role": "user", "content": prepared.question}
@@ -419,6 +430,7 @@ class Orchestrator:
             "tool_log": [],
             "proposals": list(prepared.proposals),
             "approval_id": None,
+            "truncated": bool(truncated),
         }
 
     @staticmethod
@@ -486,6 +498,7 @@ class Orchestrator:
             "tool_log": list(payload.get("tool_log") or []),
             "proposals": list(payload.get("proposals") or []),
             "approval_id": None,
+            "truncated": bool(payload.get("truncated")),
         }
 
     def _approval_state(
@@ -517,6 +530,7 @@ class Orchestrator:
             "approved_calls": sorted(state["approved_calls"]),
             "tool_log": state["tool_log"],
             "proposals": state.get("proposals", []),
+            "truncated": bool(state.get("truncated")),
         }
 
     # ------------------------------------------------------------------
@@ -759,7 +773,7 @@ class Orchestrator:
 
     @staticmethod
     def _done(state: dict[str, Any], answer: str, status: str) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "event": "done",
             "status": status,
             "answer": answer,
@@ -776,6 +790,9 @@ class Orchestrator:
                 if isinstance(item, dict)
             ],
         }
+        if state.get("truncated"):
+            payload["truncated"] = True
+        return payload
 
     @staticmethod
     def _collect(events: Iterable[dict[str, Any]]) -> OrchestratorResult:
@@ -795,6 +812,7 @@ class Orchestrator:
             status=str(done.get("status") or "ok"),
             lane=str(done.get("lane") or ""),
             proposal_ids=tuple(done.get("memories_proposed") or ()),
+            truncated=bool(done.get("truncated")),
         )
 
 

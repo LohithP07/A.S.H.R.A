@@ -175,7 +175,7 @@ Tools declare a permission tier and whether they need approval:
 | `act` | Change local state |
 | `admin` | Destructive or configuration-level work |
 
-The default tool pack is `fs_list`, `fs_read`, and `fs_search`, scoped to `notes/`, plus `spawn_agent` for delegation. `vault_remember` and `vault_append` require `act` permission plus `approved: true`. The memory pack adds `memory_search` (`read`), `memory_propose` (`draft`), `memory_remember` (`act` plus approval), and `memory_forget` (`admin` plus approval). Paths cannot escape the vault, and blocked names such as `config.json`, `.env`, and `.git` are never exposed.
+The default tool pack is `fs_list`, `fs_read`, and `fs_search`, scoped to `notes/`, plus `spawn_agent` for delegation. `vault_remember` and `vault_append` require `act` permission and an approved request; the HTTP endpoint never accepts a client-supplied approval flag. The memory pack adds `memory_search` (`read`), `memory_propose` (`draft`), `memory_remember` (`act` plus approval), and `memory_forget` (`admin` plus approval). Paths cannot escape the vault, and blocked names such as `config.json`, `.env`, and `.git` are never exposed.
 
 ### Tool-calling orchestrator
 
@@ -280,10 +280,11 @@ The rules the registry enforces:
 - **Proposals, not writes.** `normalise()` returns candidate tasks and memories. They are returned to the caller for confirmation; nothing enters the task ledger or memory store directly.
 - **Credential references, not values.** `GET /connectors` reports whether `ashra/gmail` resolves. The vault is Windows Credential Manager on Windows and an in-memory vault elsewhere, which is deliberately not persistent.
 
-Schema v5 adds `connector_cursors`, `mail_messages`, and `proposals`, and keeps
-the v4 `connectors` and `sources` tables. `ReplayConnector` feeds fixture
-records through the same path, so the whole loop is testable without a mailbox
-or a key.
+Schema v6 adds an argument hash to approvals and backfills existing rows; v5
+added `connector_cursors`, `mail_messages`, and `proposals`, and kept the v4
+`connectors` and `sources` tables. `ReplayConnector` feeds fixture records
+through the same path, so the whole loop is testable without a mailbox or a
+key.
 
 ### Email (Gmail over IMAP, read-only)
 

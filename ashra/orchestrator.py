@@ -277,20 +277,22 @@ class Orchestrator:
         if row["status"] != "pending":
             raise ValueError("That approval is no longer pending.")
 
-        decided = self.database.decide_approval(approval_id, approve)
-        if decided is None:
-            raise ValueError("That approval was already decided.")
-        self.database.record_audit(
-            "approval",
-            "decide",
-            status="approved" if approve else "denied",
-            permission=row.get("permission"),
-            request_id=request_id or row.get("request_id"),
-            session_id=row.get("session_id"),
-            detail={"tool": row.get("tool"), "arguments": row.get("arguments")},
-        )
+        def record_decision() -> None:
+            self.database.record_audit(
+                "approval",
+                "decide",
+                status="approved" if approve else "denied",
+                permission=row.get("permission"),
+                request_id=request_id or row.get("request_id"),
+                session_id=row.get("session_id"),
+                detail={"tool": row.get("tool"), "arguments": row.get("arguments")},
+            )
 
         if not approve:
+            decided = self.database.decide_approval(approval_id, approve=False)
+            if decided is None:
+                raise ValueError("That approval was already decided.")
+            record_decision()
             answer = "Understood. I did not run that action."
             session_id = str(row.get("session_id") or "")
             question = str(row.get("question") or "")
@@ -320,7 +322,6 @@ class Orchestrator:
         state = self._restore(row.get("state"))
         if state is None:
             raise ValueError("That approval has no saved conversation state.")
-        state["approval_id"] = approval_id
 
         turn: ToolTurn | None = state.get("turn")
         if turn is None or state["next_call"] >= len(turn.calls):
@@ -328,6 +329,19 @@ class Orchestrator:
         call = turn.calls[state["next_call"]]
         if call.name != row.get("tool"):
             raise ValueError("That approval no longer matches a pending tool call.")
+        if str(row.get("session_id") or "") != str(state.get("session_id") or ""):
+            raise ValueError("That approval does not belong to this session.")
+        expected_hash = row.get("arguments_hash") or self.database.arguments_hash(
+            row.get("arguments") or {}
+        )
+        if expected_hash != self.database.arguments_hash(call.arguments):
+            raise ValueError("That approval does not match the pending arguments.")
+
+        decided = self.database.decide_approval(approval_id, approve=True)
+        if decided is None:
+            raise ValueError("That approval was already decided.")
+        record_decision()
+        state["approval_id"] = approval_id
 
         config = load_config(self.chat.config_path)
         lane = str(state.get("lane") or LANE_LOCAL)

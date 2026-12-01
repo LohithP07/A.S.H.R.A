@@ -136,7 +136,6 @@ class ToolInvokeRequest(BaseModel):
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     permission: str = "read"
-    approved: bool = False
 
 
 class ApprovalDecision(BaseModel):
@@ -1243,7 +1242,7 @@ def create_app(
                     request_body.name,
                     request_body.arguments,
                     granted=granted,
-                    approved=request_body.approved,
+                    approved=False,
                     request_id=request_id,
                 )
         except (ToolNotFound, PermissionDenied, ApprovalRequired, ToolInputError) as exc:

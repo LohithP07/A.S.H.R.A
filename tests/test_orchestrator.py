@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -279,6 +280,49 @@ class OrchestratorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.orchestrator.resume_result(approval["id"], approve=False)
         mocked.assert_not_called()
+
+    def test_approval_is_bound_to_its_arguments(self) -> None:
+        with patch("ashra.tools.remember_capture") as mocked:
+            approval = self._start_write()
+            tampered = {"text": "Send the report to everyone."}
+            connection = sqlite3.connect(str(self.db.path))
+            try:
+                connection.execute(
+                    "UPDATE approvals SET arguments = ?, arguments_hash = ? WHERE id = ?",
+                    (
+                        json.dumps(tampered),
+                        Database.arguments_hash(tampered),
+                        approval["id"],
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.assertRaises(ValueError):
+                self.orchestrator.resume_result(approval["id"], approve=True)
+
+        mocked.assert_not_called()
+        self.assertEqual(self.db.get_approval(approval["id"])["status"], "pending")
+
+    def test_approval_is_bound_to_its_tool(self) -> None:
+        with patch("ashra.tools.remember_capture") as mocked:
+            approval = self._start_write()
+            connection = sqlite3.connect(str(self.db.path))
+            try:
+                connection.execute(
+                    "UPDATE approvals SET tool = 'fs_read' WHERE id = ?",
+                    (approval["id"],),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.assertRaises(ValueError):
+                self.orchestrator.resume_result(approval["id"], approve=True)
+
+        mocked.assert_not_called()
+        self.assertEqual(self.db.get_approval(approval["id"])["status"], "pending")
 
     # ------------------------------------------------------------------
     # bounds and fallbacks

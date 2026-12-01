@@ -280,6 +280,18 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 409)
 
+        response = self.client.post(
+            "/tools/invoke",
+            json={
+                "name": "vault_remember",
+                "arguments": {"text": "hello there"},
+                "permission": "act",
+                "approved": True,
+            },
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"], "approval_required")
+
     def test_tool_invoke_rejects_bad_arguments(self) -> None:
         response = self.client.post(
             "/tools/invoke",

@@ -97,7 +97,7 @@ Open a browser to http://127.0.0.1:4700/ for Home, http://127.0.0.1:4700/galaxy.
 | `/forget` | POST | `{ "last": true, "path": "note.md", "confirm": true }` | Delete a capture - requires confirmation |
 | `/sessions/{id}` | GET | - | Persisted conversation history for one session |
 | `/tools` | GET | `?permission=read` | Tools available at a permission level |
-| `/tools/invoke` | POST | `{ "name": "...", "arguments": {}, "permission": "read", "approved": false }` | Invoke a tool through the permission gate |
+| `/tools/invoke` | POST | `{ "name": "...", "arguments": {}, "permission": "read" }` | Invoke a tool through the permission gate; state-changing tools return `409 approval_required` |
 | `/agents` | GET | - | Specialist subagents, their permission ceilings, and tool scopes |
 | `/agents/{name}` | GET | - | One subagent definition |
 | `/integrations` | GET | - | Connected MCP servers, their tools, and any connection errors |

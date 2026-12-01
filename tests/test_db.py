@@ -121,7 +121,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(len(store.history(session_id)), 2)
 
     # ------------------------------------------------------------------
-    # connectors and sources (schema v4)
+    # connectors and sources (schema v6)
     # ------------------------------------------------------------------
     def test_schema_reports_current_version(self) -> None:
         connection = sqlite3.connect(str(self.db.path))
@@ -129,7 +129,7 @@ class DatabaseTests(unittest.TestCase):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
         finally:
             connection.close()
-        self.assertEqual(version, 5)
+        self.assertEqual(version, 6)
 
     def test_source_upsert_is_idempotent_by_external_id(self) -> None:
         source_id, created = self.db.upsert_source(
@@ -215,7 +215,35 @@ class DatabaseTests(unittest.TestCase):
         finally:
             connection.close()
         self.assertEqual(rows, {"m1": "internal", "m2": "private"})
-        self.assertEqual(version, 5)
+        self.assertEqual(version, 6)
+
+    def test_v5_approvals_get_an_arguments_hash_on_open(self) -> None:
+        approval_id = self.db.create_approval(
+            tool="vault_remember",
+            arguments={"text": "hello"},
+        )
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            connection.execute("ALTER TABLE approvals DROP COLUMN arguments_hash")
+            connection.execute("PRAGMA user_version = 5")
+            connection.commit()
+        finally:
+            connection.close()
+
+        reopened = Database(self.db.path)
+        reopened.initialize()
+
+        row = reopened.get_approval(approval_id)
+        self.assertEqual(
+            row["arguments_hash"],
+            Database.arguments_hash({"text": "hello"}),
+        )
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(version, 6)
 
 
 if __name__ == "__main__":

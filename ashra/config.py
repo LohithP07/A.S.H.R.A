@@ -231,6 +231,14 @@ def load_config(path: Path) -> AppConfig:
     if not isinstance(raw, dict):
         raise ConfigError("config.json must contain a JSON object.")
 
+    raw_key = _text(raw, "api_key", PLACEHOLDER_API_KEY)
+    if _is_real_key(raw_key):
+        raise ConfigError(
+            "Plaintext api_key is not accepted in config.json. Store the key "
+            "with `python -m ashra.credentials set <ref>` and set "
+            "`credential_ref` to that name."
+        )
+
     provider = _text(raw, "provider", "anthropic").lower()
     default_api_base = (
         DEFAULT_LOCAL_BASE
@@ -247,7 +255,7 @@ def load_config(path: Path) -> AppConfig:
     chat = _section(raw, "chat")
 
     return AppConfig(
-        api_key=_text(raw, "api_key", PLACEHOLDER_API_KEY),
+        api_key=PLACEHOLDER_API_KEY,
         model=_text(raw, "model", DEFAULT_MODEL),
         provider=provider,
         max_notes=_bounded_int(raw, "max_notes", 6, 1, 12),

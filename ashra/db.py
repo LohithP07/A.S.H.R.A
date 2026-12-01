@@ -12,6 +12,7 @@ holding a process-wide lock during model calls.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -24,7 +25,7 @@ from typing import Any
 
 from .sessions import SESSION_RE
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_TTL_SECONDS = 6 * 60 * 60
 DEFAULT_APPROVAL_TTL_SECONDS = 15 * 60
 DEFAULT_MAX_MESSAGES = 8
@@ -109,6 +110,7 @@ class Database:
                         session_id TEXT,
                         tool TEXT NOT NULL,
                         arguments TEXT NOT NULL,
+                        arguments_hash TEXT,
                         permission TEXT,
                         request_id TEXT,
                         question TEXT,
@@ -286,19 +288,66 @@ class Database:
                     self.fts_enabled = True
                 except sqlite3.OperationalError:
                     self.fts_enabled = False
-                # Forward-only data migrations.  Schema v4 replaced the old
-                # three-value sensitivity vocabulary with the PRD's five
-                # classes; existing rows move forward and never back.
                 current = int(
                     connection.execute("PRAGMA user_version").fetchone()[0]
                 )
-                if current < 4:
-                    connection.execute(
-                        "UPDATE memories SET sensitivity = 'internal' "
-                        "WHERE sensitivity = 'normal'"
-                    )
+                self._migrate(connection, current)
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._initialized = True
+
+    @staticmethod
+    def arguments_hash(arguments: dict[str, Any] | None) -> str:
+        """Return a stable digest of a tool-call argument object."""
+        canonical = json.dumps(
+            arguments or {},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _ensure_column(
+        connection: sqlite3.Connection,
+        table: str,
+        column: str,
+        ddl: str,
+    ) -> None:
+        columns = {
+            row["name"]
+            for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+    def _migrate(self, connection: sqlite3.Connection, current: int) -> None:
+        """Apply additive, forward-only migrations to an existing database.
+
+        ``CREATE TABLE IF NOT EXISTS`` never evolves an existing table, so any
+        column added after a database was created must be introduced here.
+        """
+        if current < 4:
+            # Schema v4 replaced the old three-value sensitivity vocabulary
+            # with the five classes used by the privacy router.
+            connection.execute(
+                "UPDATE memories SET sensitivity = 'internal' "
+                "WHERE sensitivity = 'normal'"
+            )
+        if current < 6:
+            self._ensure_column(connection, "approvals", "arguments_hash", "TEXT")
+            rows = connection.execute(
+                "SELECT id, arguments FROM approvals WHERE arguments_hash IS NULL"
+            ).fetchall()
+            for row in rows:
+                try:
+                    arguments = json.loads(row["arguments"])
+                except (TypeError, ValueError):
+                    arguments = {}
+                connection.execute(
+                    "UPDATE approvals SET arguments_hash = ? WHERE id = ?",
+                    (self.arguments_hash(arguments), row["id"]),
+                )
 
     # ------------------------------------------------------------------
     # sessions and messages
@@ -563,6 +612,7 @@ class Database:
             "session_id": row["session_id"],
             "tool": row["tool"],
             "arguments": decode(row["arguments"]) or {},
+            "arguments_hash": row["arguments_hash"],
             "permission": row["permission"],
             "request_id": row["request_id"],
             "question": row["question"],
@@ -589,8 +639,9 @@ class Database:
                 """
                 INSERT INTO approvals
                     (id, created_at, updated_at, status, session_id, tool,
-                     arguments, permission, request_id, question, state)
-                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                     arguments, arguments_hash, permission, request_id, question,
+                     state)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -599,6 +650,7 @@ class Database:
                     session_id,
                     str(tool),
                     json.dumps(arguments, ensure_ascii=False, default=str),
+                    self.arguments_hash(arguments),
                     permission,
                     request_id,
                     question,

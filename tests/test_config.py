@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
+import ashra
+import ashra.api
 from ashra.config import PLACEHOLDER_API_KEY, load_config
 from ashra.errors import ConfigError
 
@@ -35,7 +38,7 @@ class ConfigTests(unittest.TestCase):
     def test_values_are_bounded(self) -> None:
         self.write(
             {
-                "api_key": "real-key",
+                "credential_ref": "ashra/test",
                 "model": "test-model",
                 "provider": "anthropic",
                 "max_notes": 99,
@@ -64,6 +67,19 @@ class ConfigTests(unittest.TestCase):
         self.write({"api_key": "PUT-YOUR-KEY-HERE", "model": "test-model"})
         config = load_config(self.path)
         self.assertFalse(config.configured)
+
+    def test_plaintext_api_key_is_rejected(self) -> None:
+        self.write({"api_key": "sk-real-secret", "model": "test-model"})
+        with self.assertRaises(ConfigError):
+            load_config(self.path)
+
+
+class VersionTests(unittest.TestCase):
+    def test_package_api_and_project_versions_match(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(ashra.__version__, project["project"]["version"])
+        self.assertEqual(ashra.api.VERSION, project["project"]["version"])
 
 
 class LaneConfigTests(unittest.TestCase):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from ashra.api import MAX_BODY_BYTES, create_app
+from ashra.api import MAX_BODY_BYTES, BodyLimitMiddleware, create_app
 from ashra.chat import ChatResult, ChatService
 from ashra.db import Database, SQLiteSessionStore
 from ashra.errors import NotConfiguredError
@@ -165,6 +166,63 @@ class ServerTests(unittest.TestCase):
         response = self.client.get("/health", headers={"origin": "http://evil.example"})
         self.assertEqual(response.status_code, 200)
 
+    def test_security_headers_are_set(self) -> None:
+        response = self.client.get("/health")
+        policy = response.headers["content-security-policy"]
+        self.assertIn("default-src 'self'", policy)
+        self.assertIn("frame-ancestors 'none'", policy)
+        self.assertEqual(response.headers["x-frame-options"], "DENY")
+        self.assertEqual(response.headers["referrer-policy"], "no-referrer")
+
+        docs = self.client.get("/api/docs")
+        self.assertEqual(docs.status_code, 200)
+        self.assertNotIn("content-security-policy", docs.headers)
+
+    def test_oversized_streamed_request_is_rejected(self) -> None:
+        def body():
+            yield b"x" * (MAX_BODY_BYTES + 1)
+
+        response = self.client.post("/chat", content=body())
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["error"], "payload_too_large")
+
+    def test_body_limit_middleware_rejects_chunked_bodies(self) -> None:
+        called = False
+
+        async def app(_scope, _receive, _send) -> None:
+            nonlocal called
+            called = True
+
+        chunks = [
+            {"type": "http.request", "body": b"a" * 700, "more_body": True},
+            {"type": "http.request", "body": b"b" * 700, "more_body": False},
+        ]
+        sent: list[dict] = []
+
+        async def receive():
+            return chunks.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        asyncio.run(
+            BodyLimitMiddleware(app, max_bytes=1024)(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "headers": [
+                        (b"content-length", b"10"),
+                        (b"transfer-encoding", b"chunked"),
+                    ],
+                },
+                receive,
+                send,
+            )
+        )
+
+        self.assertFalse(called)
+        self.assertEqual(sent[0]["status"], 413)
+
     # ------------------------------------------------------------------
     # chat
     # ------------------------------------------------------------------
@@ -280,6 +338,18 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 409)
 
+        response = self.client.post(
+            "/tools/invoke",
+            json={
+                "name": "vault_remember",
+                "arguments": {"text": "hello there"},
+                "permission": "act",
+                "approved": True,
+            },
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"], "approval_required")
+
     def test_tool_invoke_rejects_bad_arguments(self) -> None:
         response = self.client.post(
             "/tools/invoke",
@@ -343,7 +413,7 @@ class ApiIntegrationTests(unittest.TestCase):
         (self.base / "config.json").write_text(
             json.dumps(
                 {
-                    "api_key": "test-key",
+                    "credential_ref": "ashra/test",
                     "model": "test-model",
                     "provider": "anthropic",
                     "max_notes": 3,

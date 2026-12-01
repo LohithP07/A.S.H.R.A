@@ -38,6 +38,9 @@ from .router import (
 from .sessions import SessionBackend, SessionStore
 
 SUPPORTED_PROVIDERS = {"anthropic", "nvidia", "openai_compatible", "ollama", "local"}
+PROMPT_HISTORY_SHARE = 0.20
+PROMPT_RETRIEVAL_SHARE = 0.75
+MIN_PROMPT_CHARS = 2048
 
 REFUSAL_ANSWER = (
     "I can't pass this to a model. It looks like secret material — a credential, "
@@ -64,6 +67,7 @@ class ChatResult:
     lane: str = ""
     sensitivity: str = ""
     route: dict[str, Any] | None = None
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,7 @@ class Prepared:
     proposals: tuple[dict[str, Any], ...] = ()
     immediate: ChatResult | None = None
     sensitivity: str = "internal"
+    history_truncated: bool = False
 
 
 # Backwards-compatible alias for the original private name.
@@ -202,6 +207,23 @@ class ChatService:
                 ),
             )
 
+        if not config.configured:
+            if config.provider in {"ollama", "local"}:
+                raise NotConfiguredError(
+                    "The local lane isn't configured. Set local.model in "
+                    "config.json, start Ollama, then reload."
+                )
+            raise NotConfiguredError(
+                "A.S.H.R.A is not configured. Store the provider key with "
+                "`python -m ashra.credentials set <ref>`, set `credential_ref` "
+                "in config.json, then reload."
+            )
+        if config.provider not in SUPPORTED_PROVIDERS:
+            raise NotConfiguredError(
+                f"Provider '{config.provider}' is not implemented yet. "
+                f"Use one of: {', '.join(sorted(SUPPORTED_PROVIDERS))}."
+            )
+
         proposals: tuple[dict[str, Any], ...] = ()
         if self.memory is not None:
             proposals = tuple(
@@ -212,24 +234,12 @@ class ChatService:
                 )
             )
 
-        if not config.configured:
-            if config.provider in {"ollama", "local"}:
-                raise NotConfiguredError(
-                    "The local lane isn't configured. Set local.model in "
-                    "config.json, start Ollama, then reload."
-                )
-            raise NotConfiguredError(
-                "A.S.H.R.A is not configured. Paste your provider API key into "
-                "config.json, set the model, then reload."
-            )
-        if config.provider not in SUPPORTED_PROVIDERS:
-            raise NotConfiguredError(
-                f"Provider '{config.provider}' is not implemented yet. "
-                f"Use one of: {', '.join(sorted(SUPPORTED_PROVIDERS))}."
-            )
-
         self.sessions.max_messages = max(2, config.max_history)
         history = self.sessions.history(session_id)
+        history, history_truncated = _trim_history(
+            history,
+            int(_prompt_total_chars(config) * PROMPT_HISTORY_SHARE),
+        )
         previous_questions = [
             message["content"]
             for message in history
@@ -263,6 +273,7 @@ class ChatService:
             history=history,
             matches=matches,
             memories=memories,
+            history_truncated=history_truncated,
             proposals=proposals,
             sensitivity=payload_sensitivity,
         )
@@ -495,10 +506,13 @@ class ChatService:
                 proposals=prepared.proposals,
             )
 
+        prompt_meta: dict[str, Any] = {}
         system = build_system_prompt(
             prepared.matches,
             prepared.config,
             prepared.memories,
+            meta=prompt_meta,
+            reserved_chars=_reserved_chars(prepared.history, prepared.question),
         )
         messages = prepared.history + [
             {"role": "user", "content": prepared.question}
@@ -516,6 +530,9 @@ class ChatService:
             lane=route.lane,
             sensitivity=route.sensitivity,
             route=route.as_dict(),
+            truncated=bool(
+                prompt_meta.get("truncated") or prepared.history_truncated
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -562,10 +579,13 @@ class ChatService:
         nodes = [item.note.id for item in prepared.matches]
         yield {"event": "sources", "sources": sources, "nodes": nodes}
 
+        prompt_meta: dict[str, Any] = {}
         system = build_system_prompt(
             prepared.matches,
             prepared.config,
             prepared.memories,
+            meta=prompt_meta,
+            reserved_chars=_reserved_chars(prepared.history, prepared.question),
         )
         messages = prepared.history + [
             {"role": "user", "content": prepared.question}
@@ -576,7 +596,7 @@ class ChatService:
         for chunk in _chunks(answer):
             yield {"event": "token", "text": chunk}
 
-        yield {
+        done: dict[str, object] = {
             "event": "done",
             "answer": answer,
             "nodes": nodes,
@@ -588,6 +608,9 @@ class ChatService:
             "sensitivity": route.sensitivity,
             "route": route.as_dict(),
         }
+        if prompt_meta.get("truncated") or prepared.history_truncated:
+            done["truncated"] = True
+        yield done
 
     def _stream_result(self, result: ChatResult) -> Iterator[dict[str, object]]:
         yield {
@@ -597,7 +620,7 @@ class ChatService:
         }
         for chunk in _chunks(result.answer):
             yield {"event": "token", "text": chunk}
-        yield {
+        done: dict[str, object] = {
             "event": "done",
             "answer": result.answer,
             "nodes": result.nodes,
@@ -609,6 +632,9 @@ class ChatService:
             "sensitivity": result.sensitivity,
             "route": result.route,
         }
+        if result.truncated:
+            done["truncated"] = True
+        yield done
 
 
 def _chunks(text: str) -> Iterator[str]:
@@ -617,23 +643,87 @@ def _chunks(text: str) -> Iterator[str]:
         yield match.group(0)
 
 
+def _prompt_total_chars(config: AppConfig) -> int:
+    return max(MIN_PROMPT_CHARS, int(config.local_num_ctx) * 4)
+
+
+def _trim_history(
+    history: list[dict[str, str]],
+    limit: int,
+) -> tuple[list[dict[str, str]], bool]:
+    """Keep the most recent history that fits, dropping older messages."""
+    if limit <= 0:
+        return [], bool(history)
+    kept: list[dict[str, str]] = []
+    used = 0
+    truncated = False
+    for message in reversed(history):
+        content = str(message.get("content") or "")
+        cost = len(content) + 16
+        if used + cost > limit:
+            truncated = True
+            break
+        kept.append(message)
+        used += cost
+    kept.reverse()
+    return kept, truncated
+
+
+def _reserved_chars(history: list[dict[str, str]], question: str) -> int:
+    return sum(len(str(item.get("content") or "")) for item in history) + len(question) + 64
+
+
+def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
+    """Cut text to ``limit`` characters without splitting a word."""
+    limit = max(1, int(limit))
+    if len(text) <= limit:
+        return text, False
+    cut = text[: max(1, limit - 1)]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip()
+    if not cut:
+        cut = text[: max(1, limit - 1)]
+    return cut + "…", True
+
+
 def build_system_prompt(
     matches: list[ScoredNote],
     config: AppConfig,
     memories: tuple[dict[str, Any], ...] = (),
+    *,
+    meta: dict[str, Any] | None = None,
+    reserved_chars: int = 0,
 ) -> str:
-    blocks: list[str] = []
+    """Build the grounded prompt within a total character budget.
 
+    The persona, rules, history, and question are reserved first; the
+    remaining space is split between notes and memory.  Whole notes are
+    skipped when they do not fit; a single note is shortened only to
+    ``note_chars``.
+    """
+    total_chars = _prompt_total_chars(config)
+    base_chars = len(compose_system_prompt("", ""))
+    available = max(0, total_chars - base_chars - max(0, reserved_chars))
+    notes_budget = int(available * PROMPT_RETRIEVAL_SHARE)
+    memory_budget = max(0, available - notes_budget)
+    truncated = False
+
+    blocks: list[str] = []
+    notes_used = 0
     for index, item in enumerate(matches, start=1):
         note = item.note
-        text = note.text.strip()
-        if len(text) > config.note_chars:
-            text = text[: config.note_chars].rsplit(" ", 1)[0] + "…"
-        blocks.append(f"[{index}] {note.title} ({note.path})")
-        blocks.append(text)
-        blocks.append("")
+        text, cut = _truncate_text(note.text.strip(), config.note_chars)
+        truncated = truncated or cut
+        block = f"[{index}] {note.title} ({note.path})\n{text}\n"
+        if notes_used + len(block) > notes_budget:
+            truncated = True
+            continue
+        blocks.append(block)
+        notes_used += len(block)
 
     memory_blocks: list[str] = []
+    memory_used = 0
     for memory in memories:
         kind = str(memory.get("kind") or "memory")
         confidence = float(memory.get("confidence") or 0.0)
@@ -641,9 +731,17 @@ def build_system_prompt(
         content = str(memory.get("content") or "").strip()
         if not content:
             continue
-        memory_blocks.append(
-            f"- [{kind} · {confidence:.2f} · {source}] {content}"
-        )
+        block = f"- [{kind} · {confidence:.2f} · {source}] {content}"
+        if memory_used + len(block) > memory_budget:
+            truncated = True
+            continue
+        memory_blocks.append(block)
+        memory_used += len(block)
+
+    if meta is not None:
+        meta["truncated"] = truncated
+        meta["notes_chars"] = notes_used
+        meta["memory_chars"] = memory_used
 
     return compose_system_prompt(
         "\n".join(blocks),

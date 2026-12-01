@@ -11,7 +11,8 @@ risk level and an approval rule.  This module is the single gate:
 
 The first tool pack is deliberately read-only and rooted at ``notes/``.  A
 write tool is included to prove the approval path, but it cannot run without an
-explicit ``approved=True`` from the caller.
+explicit ``approved=True`` from the orchestrator's approval flow.  The HTTP
+``/tools/invoke`` endpoint never supplies that flag.
 """
 
 from __future__ import annotations

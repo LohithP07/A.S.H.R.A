@@ -6,9 +6,13 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from ashra.chat import ChatService
+from ashra.chat import ChatService, build_system_prompt
+from ashra.config import load_config
+from ashra.db import Database
 from ashra.errors import NotConfiguredError
+from ashra.memory import MemoryStore
 from ashra.notes import Note
+from ashra.retrieval import ScoredNote
 
 
 def make_note(
@@ -59,7 +63,8 @@ class ChatServiceTests(unittest.TestCase):
         self.config_path.write_text(
             json.dumps(
                 {
-                    "api_key": "test-key" if configured else "PUT-YOUR-KEY-HERE",
+                    "credential_ref": "ashra/test" if configured else "",
+                    "api_key": "PUT-YOUR-KEY-HERE",
                     "model": "test-model",
                     "provider": "anthropic",
                     "max_notes": 3,
@@ -86,6 +91,65 @@ class ChatServiceTests(unittest.TestCase):
         self.write_config(configured=False)
         with self.assertRaises(NotConfiguredError):
             self.service([]).ask("What is our pricing strategy?")
+
+    def test_unconfigured_turn_does_not_create_a_memory_proposal(self) -> None:
+        self.write_config(configured=False)
+        store = MemoryStore(Database(self.base / "memory.db"))
+        service = ChatService(
+            self.base,
+            notes_loader=lambda: [],
+            provider_factory=lambda _config: self.provider,
+            memory=store,
+        )
+
+        with self.assertRaises(NotConfiguredError):
+            service.ask("I prefer dark roast coffee.")
+
+        self.assertEqual(store.list(status="proposed"), [])
+
+    def test_prompt_budget_skips_whole_notes_and_reports_truncation(self) -> None:
+        self.write_config()
+        config = load_config(self.config_path)
+        notes = [
+            ScoredNote(
+                note=make_note(index, f"Note {index}", "word " * 1000),
+                score=1.0,
+            )
+            for index in range(1, 7)
+        ]
+        meta: dict[str, object] = {}
+
+        prompt = build_system_prompt(notes, config, (), meta=meta)
+
+        self.assertTrue(meta["truncated"])
+        self.assertLessEqual(
+            len(prompt),
+            max(2048, config.local_num_ctx * 4) + 32,
+        )
+        self.assertLess(len(prompt), 30_000)
+
+    def test_space_free_note_is_truncated_to_the_limit(self) -> None:
+        self.write_config()
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "credential_ref": "ashra/test",
+                    "model": "test-model",
+                    "provider": "anthropic",
+                    "note_chars": 400,
+                }
+            ),
+            encoding="utf-8",
+        )
+        config = load_config(self.config_path)
+        note = make_note(1, "Blob", "a" * 1000)
+        meta: dict[str, object] = {}
+
+        prompt = build_system_prompt([ScoredNote(note=note, score=1.0)], config, (), meta=meta)
+
+        self.assertTrue(meta["truncated"])
+        self.assertIn("a" * 399 + "…", prompt)
+        self.assertNotIn("a" * 401, prompt)
 
     def test_real_question_calls_the_provider_with_sources(self) -> None:
         self.write_config()

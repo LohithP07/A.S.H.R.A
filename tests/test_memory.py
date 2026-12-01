@@ -221,7 +221,7 @@ class MemoryChatTests(unittest.TestCase):
         (self.base / "config.json").write_text(
             json.dumps(
                 {
-                    "api_key": "test-key",
+                    "credential_ref": "ashra/test",
                     "model": "test-model",
                     "provider": "anthropic",
                 }

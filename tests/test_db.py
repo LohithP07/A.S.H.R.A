@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -129,7 +130,7 @@ class DatabaseTests(unittest.TestCase):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
         finally:
             connection.close()
-        self.assertEqual(version, 6)
+        self.assertEqual(version, 7)
 
     def test_source_upsert_is_idempotent_by_external_id(self) -> None:
         source_id, created = self.db.upsert_source(
@@ -215,7 +216,7 @@ class DatabaseTests(unittest.TestCase):
         finally:
             connection.close()
         self.assertEqual(rows, {"m1": "internal", "m2": "private"})
-        self.assertEqual(version, 6)
+        self.assertEqual(version, 7)
 
     def test_v5_approvals_get_an_arguments_hash_on_open(self) -> None:
         approval_id = self.db.create_approval(
@@ -243,7 +244,171 @@ class DatabaseTests(unittest.TestCase):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
         finally:
             connection.close()
-        self.assertEqual(version, 6)
+        self.assertEqual(version, 7)
+
+    # ------------------------------------------------------------------
+    # audit integrity (OBS-04) and redaction (F-15)
+    # ------------------------------------------------------------------
+    def test_audit_chain_verifies_and_detects_tampering(self) -> None:
+        first = self.db.record_audit("chat", "ask", detail={"nodes": [1]})
+        second = self.db.record_audit("tool", "fs_read", request_id="req-2")
+
+        result = self.db.verify_audit_chain()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["checked"], 2)
+
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            connection.execute(
+                "UPDATE audit_events SET detail = ? WHERE id = ?",
+                ('{"nodes": [9]}', second),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        broken = self.db.verify_audit_chain()
+        self.assertFalse(broken["ok"])
+        self.assertEqual(broken["first_bad_id"], second)
+        self.assertEqual(broken["reason"], "hash")
+        self.assertGreater(second, first)
+
+    def test_audit_redacts_secrets_and_caps_previews(self) -> None:
+        self.db.record_audit(
+            "tool",
+            "fs_read",
+            detail={
+                "api_key": "sk-live-should-not-land",
+                "nested": {"password": "hunter2", "note": "keep me"},
+                "body": "x" * 5000,
+            },
+        )
+
+        event = self.db.list_audit()[0]
+        self.assertEqual(event["detail"]["api_key"], "[redacted]")
+        self.assertEqual(event["detail"]["nested"]["password"], "[redacted]")
+        self.assertEqual(event["detail"]["nested"]["note"], "keep me")
+        self.assertEqual(len(event["detail"]["body"]), 2001)
+        self.assertTrue(event["detail"]["body"].endswith("…"))
+        self.assertTrue(event["hash"])
+        self.assertTrue(event["prev_hash"])
+
+    def test_audit_chain_backfills_a_v6_database(self) -> None:
+        self.db.record_audit("chat", "ask")
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            connection.execute(
+                "UPDATE audit_events SET prev_hash = NULL, hash = NULL"
+            )
+            connection.execute("PRAGMA user_version = 6")
+            connection.commit()
+        finally:
+            connection.close()
+
+        reopened = Database(self.db.path)
+        reopened.initialize()
+
+        result = reopened.verify_audit_chain()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["checked"], 1)
+
+    def test_migration_writes_a_backup_and_checks_integrity(self) -> None:
+        self.db.record_audit("chat", "ask")
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            connection.execute("PRAGMA user_version = 6")
+            connection.commit()
+        finally:
+            connection.close()
+
+        reopened = Database(self.db.path)
+        reopened.initialize()
+
+        backups = list((self.db.path.parent / "backups").glob("ashra-v6-*.db"))
+        self.assertEqual(len(backups), 1)
+        self.assertGreater(backups[0].stat().st_size, 0)
+        self.assertEqual(reopened.verify_audit_chain()["checked"], 1)
+
+    def test_two_writers_extend_one_chain(self) -> None:
+        other = Database(self.db.path)
+        other.initialize()
+
+        def write(database: Database, label: str) -> None:
+            for index in range(5):
+                database.record_audit(
+                    "chat",
+                    "ask",
+                    detail={"writer": label, "index": index},
+                )
+
+        threads = [
+            threading.Thread(target=write, args=(self.db, "a")),
+            threading.Thread(target=write, args=(other, "b")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        result = self.db.verify_audit_chain()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["checked"], 10)
+
+    def test_migration_refuses_a_newer_schema(self) -> None:
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            connection.execute("PRAGMA user_version = 8")
+            connection.commit()
+        finally:
+            connection.close()
+
+        with self.assertRaises(RuntimeError):
+            Database(self.db.path).initialize()
+
+    # ------------------------------------------------------------------
+    # approval expiry (POL-04)
+    # ------------------------------------------------------------------
+    def test_expired_approval_cannot_be_decided(self) -> None:
+        approval_id = self.db.create_approval(
+            tool="vault_remember",
+            arguments={"text": "hello"},
+        )
+        connection = sqlite3.connect(str(self.db.path))
+        try:
+            connection.execute(
+                "UPDATE approvals SET expires_at = ? WHERE id = ?",
+                (time.time() - 1, approval_id),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        self.assertIsNone(self.db.decide_approval(approval_id, approve=True))
+        self.assertEqual(self.db.get_approval(approval_id)["status"], "expired")
+        self.assertEqual(self.db.count_approvals(status="pending"), 0)
+
+    def test_irreversible_approval_gets_a_shorter_expiry(self) -> None:
+        approval_id = self.db.create_approval(
+            tool="run_shell",
+            arguments={},
+            permission="admin",
+        )
+        row = self.db.get_approval(approval_id)
+        self.assertEqual(row["risk"], "irreversible")
+        self.assertLessEqual(
+            row["expires_at"] - row["created_at"],
+            5 * 60 + 1,
+        )
+
+    def test_consumed_approval_records_when_it_was_spent(self) -> None:
+        approval_id = self.db.create_approval(
+            tool="vault_remember",
+            arguments={"text": "hello"},
+        )
+        decided = self.db.decide_approval(approval_id, approve=True)
+        self.assertIsNotNone(decided)
+        self.assertIsNotNone(decided["consumed_at"])
+        self.assertGreaterEqual(decided["consumed_at"], decided["created_at"])
 
 
 if __name__ == "__main__":

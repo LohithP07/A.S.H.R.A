@@ -264,6 +264,44 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(any(event["event"] == "chat" for event in events))
         self.assertTrue(any(event["status"] == "ok" for event in events))
 
+    def test_audit_chain_verifies_over_http(self) -> None:
+        self.client.post("/chat", json={"question": "hello"})
+        response = self.client.get("/audit/verify")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["ok"])
+        self.assertGreaterEqual(payload["checked"], 1)
+
+    def test_pause_and_resume_are_audited(self) -> None:
+        autonomy = self.client.get("/autonomy").json()
+        self.assertFalse(autonomy["paused"])
+        self.assertEqual(autonomy["schema_version"], 7)
+
+        paused = self.client.post(
+            "/autonomy/pause",
+            json={"reason": "kill-switch drill"},
+        )
+        self.assertEqual(paused.status_code, 200)
+        self.assertTrue(paused.json()["paused"])
+        self.assertTrue((self.base / "data" / "PAUSED").is_file())
+        self.assertTrue(self.client.get("/status").json()["paused"])
+
+        refused = self.client.post("/autonomy/resume", json={})
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(refused.json()["error"], "reason_required")
+        self.assertTrue(self.client.get("/autonomy").json()["paused"])
+
+        resumed = self.client.post(
+            "/autonomy/resume",
+            json={"reason": "drill complete"},
+        )
+        self.assertEqual(resumed.status_code, 200)
+        self.assertFalse(resumed.json()["paused"])
+
+        events = self.client.get("/audit?event=autonomy").json()["events"]
+        self.assertEqual({item["action"] for item in events}, {"pause", "resume"})
+        self.assertTrue(all(item["reason_code"] for item in events))
+
     # ------------------------------------------------------------------
     # streaming
     # ------------------------------------------------------------------

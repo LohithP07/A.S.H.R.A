@@ -57,8 +57,9 @@ from .agents import (
 from .chat import ChatService
 from .config import CHAT_MODELS, load_config
 from .connectors import ConnectorRegistry
+from .control import read_pause, set_pause
 from .credentials import CredentialVault, get_vault
-from .db import Database, SQLiteSessionStore
+from .db import Database, SCHEMA_VERSION, SQLiteSessionStore
 from .errors import (
     ApprovalRequired,
     CapabilityDenied,
@@ -141,6 +142,10 @@ class ToolInvokeRequest(BaseModel):
 
 class ApprovalDecision(BaseModel):
     approve: bool = False
+
+
+class AutonomyCommand(BaseModel):
+    reason: str = ""
 
 
 class MailSyncRequest(BaseModel):
@@ -720,6 +725,7 @@ def create_app(
             "sessions": db.count_sessions(),
             "messages": db.count_messages(),
             "approvals": db.count_approvals(),
+            "paused": read_pause(base) is not None,
             "tools": len(tools.list(Permission.ADMIN)),
             "agents": len(agent_registry),
             "connectors": len(connector_registry),
@@ -1566,6 +1572,64 @@ def create_app(
     @app.get("/audit")
     def audit_log(limit: int = 50, event: str | None = None) -> dict[str, Any]:
         return {"events": db.list_audit(limit=limit, event=event)}
+
+    @app.get("/audit/verify")
+    def audit_verify() -> dict[str, Any]:
+        """Recompute the hash chain and report the first break (OBS-04)."""
+        return db.verify_audit_chain()
+
+    # ------------------------------------------------------------------
+    # autonomy control (M0: pause state before any scheduler exists)
+    # ------------------------------------------------------------------
+    @app.get("/autonomy")
+    def autonomy() -> dict[str, Any]:
+        state = read_pause(base)
+        return {
+            "paused": state is not None,
+            "reason": state.get("reason") if state else None,
+            "paused_at": state.get("paused_at") if state else None,
+            "version": VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "pending_approvals": db.count_approvals(),
+            "database": str(db.path),
+        }
+
+    @app.post("/autonomy/pause")
+    def pause_autonomy(
+        request_body: AutonomyCommand,
+        request: Request,
+    ) -> Any:
+        """Stop scheduling and new steps; leave the UI and approvals open."""
+        state = set_pause(base, paused=True, reason=request_body.reason)
+        db.record_audit(
+            "autonomy",
+            "pause",
+            actor="owner",
+            reason_code="autonomy_pause",
+            request_id=_request_id(request),
+            evidence={"paused_at": state["paused_at"]},
+            detail={"reason": request_body.reason[:500]},
+        )
+        return autonomy()
+
+    @app.post("/autonomy/resume")
+    def resume_autonomy(
+        request_body: AutonomyCommand,
+        request: Request,
+    ) -> Any:
+        """Resume after a pause; a reason is mandatory and audited."""
+        if not request_body.reason.strip():
+            return _error(400, "reason_required", "Resume requires a reason.")
+        set_pause(base, paused=False, reason=request_body.reason)
+        db.record_audit(
+            "autonomy",
+            "resume",
+            actor="owner",
+            reason_code="autonomy_resume",
+            request_id=_request_id(request),
+            detail={"reason": request_body.reason[:500]},
+        )
+        return autonomy()
 
     @app.post("/rebuild")
     def rebuild(request: Request) -> dict[str, Any]:

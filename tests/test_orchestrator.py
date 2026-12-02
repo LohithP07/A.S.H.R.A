@@ -281,6 +281,12 @@ class OrchestratorTests(unittest.TestCase):
                 self.orchestrator.resume_result(approval["id"], approve=False)
         mocked.assert_not_called()
 
+        events = self.db.list_audit(event="approval", limit=20)
+        replays = [item for item in events if item["action"] == "replay_rejected"]
+        self.assertEqual(len(replays), 1)
+        self.assertEqual(replays[0]["reason_code"], "approval_denied")
+        self.assertEqual(replays[0]["evidence"]["approval_id"], approval["id"])
+
     def test_approval_is_bound_to_its_arguments(self) -> None:
         with patch("ashra.tools.remember_capture") as mocked:
             approval = self._start_write()
@@ -294,6 +300,25 @@ class OrchestratorTests(unittest.TestCase):
                         Database.arguments_hash(tampered),
                         approval["id"],
                     ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.assertRaises(ValueError):
+                self.orchestrator.resume_result(approval["id"], approve=True)
+
+        mocked.assert_not_called()
+        self.assertEqual(self.db.get_approval(approval["id"])["status"], "pending")
+
+    def test_approval_is_bound_to_its_permission(self) -> None:
+        with patch("ashra.tools.remember_capture") as mocked:
+            approval = self._start_write()
+            connection = sqlite3.connect(str(self.db.path))
+            try:
+                connection.execute(
+                    "UPDATE approvals SET permission = 'read' WHERE id = ?",
+                    (approval["id"],),
                 )
                 connection.commit()
             finally:

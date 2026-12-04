@@ -115,7 +115,11 @@ Open a browser to http://127.0.0.1:4700/ for Home, http://127.0.0.1:4700/galaxy.
 | `/cache/purge` | POST | - | Enforce the mail retention window now |
 | `/approvals` | GET | `?status=pending&limit=50` | Pending and recent approval requests |
 | `/approvals/{id}` | POST | `{ "approve": true }` | Approve or deny a pending tool call and resume the answer |
-| `/audit` | GET | `?limit=50&event=chat` | Recent audit events |
+| `/audit` | GET | `?limit=50&event=chat` | Recent audit events, including each row's hash and reason code |
+| `/audit/verify` | GET | - | Recompute the audit hash chain and report the first break |
+| `/autonomy` | GET | - | Pause state, schema version, and pending approvals |
+| `/autonomy/pause` | POST | `{ "reason": "..." }` | Stop scheduling and new steps |
+| `/autonomy/resume` | POST | `{ "reason": "..." }` | Resume; a reason is required and audited |
 | `/memory` | GET | `?status=&kind=&limit=` | Memories plus global lifecycle stats |
 | `/memory` | POST | `{ "content": "...", "kind": "fact", "status": "proposed" }` | Create one memory |
 | `/memory/stats` | GET | - | Lifecycle counts and health signals |
@@ -139,6 +143,19 @@ All responses are JSON except `/chat/stream`, which uses `text/event-stream`. Th
 ### Persistence and audit
 
 Conversations, memory, approvals, and audit events live in `data/ashra.db` (SQLite, git-ignored). The database stores sessions, messages, typed memories, memory links and events, and audit records for chat, vault, memory, and tool actions. The in-memory `SessionStore` remains available for tests and scripts; the API injects the SQLite-backed store.
+
+Audit rows are hash-chained: each row carries the previous row's hash, and `GET /audit/verify` (or `ashra-control verify-audit`) recomputes the chain and names the first row that does not match. Secret-shaped keys (`api_key`, `token`, `password`, and similar) are redacted before storage, and string previews are capped at 2,000 characters. The chain detects an edited row; it cannot detect deletion of the newest rows because there is no external anchor.
+
+The pause flag is `data/PAUSED`, written atomically. It is a file rather than a database row so the switch still works when the model, network, or viewer is unavailable:
+
+```powershell
+python -m ashra.control pause --reason "maintenance"
+python -m ashra.control status
+python -m ashra.control resume --reason "maintenance finished"
+python -m ashra.control verify-audit
+```
+
+`ashra-control` is the installed entry point. The same operations are available at `POST /autonomy/pause` and `POST /autonomy/resume`; resuming requires a reason, and both transitions are audited.
 
 ### Memory
 
@@ -181,7 +198,7 @@ The default tool pack is `fs_list`, `fs_read`, and `fs_search`, scoped to `notes
 
 `/chat` and `/chat/stream` run a bounded loop: retrieve notes, ask the model, execute any tools it requests through the permission gate, feed the results back, and repeat. The loop stops after six model turns, so a confused model cannot run forever.
 
-Chat requests carry a `permission` tier (`read` by default; the viewer sends `act`). Read tools run immediately. A state-changing tool that requires approval does not run: the orchestrator stores the pending call in `data/ashra.db`, emits `approval_required`, and returns `status: "awaiting_approval"`. Approving the call through `POST /approvals/{id}` executes it and resumes the answer with the saved conversation state.
+Chat requests carry a `permission` tier (`read` by default; the viewer sends `act`). Read tools run immediately. A state-changing tool that requires approval does not run: the orchestrator stores the pending call in `data/ashra.db`, emits `approval_required`, and returns `status: "awaiting_approval"`. Approving the call through `POST /approvals/{id}` executes it and resumes the answer with the saved conversation state. Approvals are single-use and bound to the session, tool, and canonical argument hash; they expire after 15 minutes (5 for `act` and `admin`), and a replay is audited as `replay_rejected` with a reason code.
 
 Providers that do not implement tool calling still answer normally, just without tools. The Anthropic and OpenAI-compatible providers both support tool schemas and tool results.
 
@@ -280,11 +297,14 @@ The rules the registry enforces:
 - **Proposals, not writes.** `normalise()` returns candidate tasks and memories. They are returned to the caller for confirmation; nothing enters the task ledger or memory store directly.
 - **Credential references, not values.** `GET /connectors` reports whether `ashra/gmail` resolves. The vault is Windows Credential Manager on Windows and an in-memory vault elsewhere, which is deliberately not persistent.
 
-Schema v6 adds an argument hash to approvals and backfills existing rows; v5
-added `connector_cursors`, `mail_messages`, and `proposals`, and kept the v4
-`connectors` and `sources` tables. `ReplayConnector` feeds fixture records
-through the same path, so the whole loop is testable without a mailbox or a
-key.
+Schema v7 adds the audit hash chain (`prev_hash`, `hash`, `reason_code`,
+`evidence_json`), approval expiry (`expires_at`, `consumed_at`, `risk`), and a
+pre-migration backup under `data/backups/`. It backfills both the chain and
+approval expiry for existing rows. Schema v6 added an argument hash to
+approvals; v5 added `connector_cursors`, `mail_messages`, and `proposals`, and
+kept the v4 `connectors` and `sources` tables. `ReplayConnector` feeds fixture
+records through the same path, so the whole loop is testable without a mailbox
+or a key.
 
 ### Email (Gmail over IMAP, read-only)
 

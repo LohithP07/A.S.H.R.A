@@ -285,6 +285,17 @@ class Orchestrator:
         if row is None:
             raise ValueError("That approval does not exist.")
         if row["status"] != "pending":
+            self.database.record_audit(
+                "approval",
+                "replay_rejected",
+                status="denied",
+                permission=row.get("permission"),
+                request_id=request_id or row.get("request_id"),
+                session_id=row.get("session_id"),
+                reason_code=f"approval_{row['status']}",
+                evidence={"approval_id": approval_id, "status": row["status"]},
+                detail={"tool": row.get("tool")},
+            )
             raise ValueError("That approval is no longer pending.")
 
         def record_decision() -> None:
@@ -295,12 +306,28 @@ class Orchestrator:
                 permission=row.get("permission"),
                 request_id=request_id or row.get("request_id"),
                 session_id=row.get("session_id"),
+                reason_code="approved" if approve else "denied",
+                evidence={
+                    "approval_id": approval_id,
+                    "arguments_hash": row.get("arguments_hash"),
+                    "risk": row.get("risk"),
+                },
                 detail={"tool": row.get("tool"), "arguments": row.get("arguments")},
             )
 
         if not approve:
             decided = self.database.decide_approval(approval_id, approve=False)
             if decided is None:
+                self.database.record_audit(
+                    "approval",
+                    "replay_rejected",
+                    status="denied",
+                    permission=row.get("permission"),
+                    request_id=request_id or row.get("request_id"),
+                    session_id=row.get("session_id"),
+                    reason_code="approval_race_lost",
+                    evidence={"approval_id": approval_id},
+                )
                 raise ValueError("That approval was already decided.")
             record_decision()
             answer = "Understood. I did not run that action."
@@ -346,6 +373,14 @@ class Orchestrator:
         )
         if expected_hash != self.database.arguments_hash(call.arguments):
             raise ValueError("That approval does not match the pending arguments.")
+        expected_action = row.get("action_hash")
+        if expected_action and expected_action != self.database.action_hash(
+            str(row.get("tool") or ""),
+            str(row.get("arguments_hash") or ""),
+            row.get("permission"),
+            str(row.get("risk") or "normal"),
+        ):
+            raise ValueError("That approval no longer matches its permission.")
 
         config = load_config(self.chat.config_path)
         lane = str(state.get("lane") or LANE_LOCAL)
@@ -353,6 +388,16 @@ class Orchestrator:
 
         decided = self.database.decide_approval(approval_id, approve=True)
         if decided is None:
+            self.database.record_audit(
+                "approval",
+                "replay_rejected",
+                status="denied",
+                permission=row.get("permission"),
+                request_id=request_id or row.get("request_id"),
+                session_id=row.get("session_id"),
+                reason_code="approval_race_lost",
+                evidence={"approval_id": approval_id},
+            )
             raise ValueError("That approval was already decided.")
         record_decision()
         state["approval_id"] = approval_id
@@ -743,6 +788,11 @@ class Orchestrator:
             permission=spec.permission.value if spec else None,
             request_id=request_id,
             session_id=state["session_id"],
+            reason_code="approval_requested",
+            evidence={
+                "approval_id": approval_id,
+                "arguments_hash": self.database.arguments_hash(call.arguments),
+            },
             detail={"tool": call.name, "arguments": call.arguments, "approval_id": approval_id},
         )
         return {

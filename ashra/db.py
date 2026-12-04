@@ -25,10 +25,37 @@ from typing import Any
 
 from .sessions import SESSION_RE
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DEFAULT_TTL_SECONDS = 6 * 60 * 60
 DEFAULT_APPROVAL_TTL_SECONDS = 15 * 60
+IRREVERSIBLE_APPROVAL_TTL_SECONDS = 5 * 60
 DEFAULT_MAX_MESSAGES = 8
+GENESIS_HASH = "0" * 64
+AUDIT_PREVIEW_CHARS = 2_000
+AUDIT_DETAIL_CHARS = 4_000
+
+# Audit detail is written from many paths, including tool arguments and mail
+# previews.  These keys are never stored, even truncated.
+_SECRET_DETAIL_KEYS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "credential",
+        "credentials",
+        "password",
+        "passphrase",
+        "private_key",
+        "secret",
+        "token",
+        "attachment",
+        "attachments",
+    }
+)
 
 
 class Database:
@@ -65,6 +92,20 @@ class Database:
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as connection:
+                # A pre-migration backup must run before any write or schema
+                # statement: SQLite's backup API cannot copy a database while
+                # the source connection is writing.
+                existing = int(
+                    connection.execute("PRAGMA user_version").fetchone()[0]
+                )
+                if existing > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema v{existing} is newer than this build "
+                        f"(v{SCHEMA_VERSION})."
+                    )
+                if 0 < existing < SCHEMA_VERSION:
+                    connection.commit()
+                    self._backup_before_migration(connection, existing)
                 connection.execute("PRAGMA journal_mode = WAL")
                 connection.executescript(
                     """
@@ -96,6 +137,10 @@ class Database:
                         permission TEXT,
                         request_id TEXT,
                         session_id TEXT,
+                        reason_code TEXT,
+                        evidence_json TEXT,
+                        prev_hash TEXT,
+                        hash TEXT,
                         detail TEXT
                     );
 
@@ -111,11 +156,15 @@ class Database:
                         tool TEXT NOT NULL,
                         arguments TEXT NOT NULL,
                         arguments_hash TEXT,
+                        action_hash TEXT,
                         permission TEXT,
                         request_id TEXT,
                         question TEXT,
                         state TEXT,
-                        result TEXT
+                        result TEXT,
+                        risk TEXT NOT NULL DEFAULT 'normal',
+                        expires_at REAL,
+                        consumed_at REAL
                     );
 
                     CREATE INDEX IF NOT EXISTS idx_approvals_status
@@ -288,11 +337,27 @@ class Database:
                     self.fts_enabled = True
                 except sqlite3.OperationalError:
                     self.fts_enabled = False
+                # Serialize the migration itself across processes: the CLI and
+                # the server can open the same database at the same time.
+                connection.execute("BEGIN IMMEDIATE")
                 current = int(
                     connection.execute("PRAGMA user_version").fetchone()[0]
                 )
+                if current > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema v{current} is newer than this build "
+                        f"(v{SCHEMA_VERSION})."
+                    )
+                migrated = 0 < current < SCHEMA_VERSION
                 self._migrate(connection, current)
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                if current != SCHEMA_VERSION:
+                    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                if migrated:
+                    result = connection.execute("PRAGMA integrity_check").fetchone()[0]
+                    if str(result) != "ok":
+                        raise RuntimeError(
+                            f"Database integrity check failed: {result}"
+                        )
             self._initialized = True
 
     @staticmethod
@@ -304,6 +369,27 @@ class Database:
             separators=(",", ":"),
             ensure_ascii=False,
             default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def action_hash(
+        tool: str,
+        arguments_hash: str,
+        permission: str | None,
+        risk: str,
+    ) -> str:
+        """Bind a tool, its arguments, and its authority to one digest."""
+        canonical = json.dumps(
+            {
+                "tool": str(tool),
+                "arguments_hash": str(arguments_hash),
+                "permission": permission,
+                "risk": str(risk),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -348,6 +434,161 @@ class Database:
                     "UPDATE approvals SET arguments_hash = ? WHERE id = ?",
                     (self.arguments_hash(arguments), row["id"]),
                 )
+        if current < 7:
+            self._ensure_column(connection, "audit_events", "reason_code", "TEXT")
+            self._ensure_column(connection, "audit_events", "evidence_json", "TEXT")
+            self._ensure_column(connection, "audit_events", "prev_hash", "TEXT")
+            self._ensure_column(connection, "audit_events", "hash", "TEXT")
+            self._ensure_column(
+                connection,
+                "approvals",
+                "risk",
+                "TEXT NOT NULL DEFAULT 'normal'",
+            )
+            self._ensure_column(connection, "approvals", "expires_at", "REAL")
+            self._ensure_column(connection, "approvals", "consumed_at", "REAL")
+            self._ensure_column(connection, "approvals", "action_hash", "TEXT")
+            self._backfill_audit_chain(connection)
+            self._backfill_approval_expiry(connection)
+            self._backfill_approval_action_hash(connection)
+
+    def _backup_before_migration(
+        self,
+        connection: sqlite3.Connection,
+        current: int,
+    ) -> Path:
+        """Write a consistent copy of the database before a schema change."""
+        directory = self.path.parent / "backups"
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        stem = f"ashra-v{current}-{stamp}"
+        destination = directory / f"{stem}.db"
+        index = 1
+        while destination.exists():
+            destination = directory / f"{stem}-{index}.db"
+            index += 1
+        target = sqlite3.connect(str(destination))
+        try:
+            connection.backup(target)
+        finally:
+            target.close()
+        self._prune_backups(directory)
+        return destination
+
+    @staticmethod
+    def _prune_backups(directory: Path, keep: int = 5) -> None:
+        dated: list[tuple[float, Path]] = []
+        for item in directory.glob("ashra-v*.db"):
+            try:
+                dated.append((item.stat().st_mtime, item))
+            except OSError:
+                continue
+        dated.sort(reverse=True)
+        for _mtime, stale in dated[keep:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _audit_hash(payload: dict[str, Any], prev_hash: str) -> str:
+        canonical = json.dumps(
+            {"payload": payload, "prev_hash": prev_hash},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _redact_detail(value: Any, depth: int = 0) -> Any:
+        """Drop secret fields and cap every preview before it is stored."""
+        if depth > 8:
+            return "[truncated]"
+        if isinstance(value, dict):
+            redacted: dict[str, Any] = {}
+            for index, (key, item) in enumerate(value.items()):
+                if index >= 100:
+                    redacted["…"] = "[truncated]"
+                    break
+                name = str(key)
+                if name.strip().lower() in _SECRET_DETAIL_KEYS:
+                    redacted[name] = "[redacted]"
+                else:
+                    redacted[name] = Database._redact_detail(item, depth + 1)
+            return redacted
+        if isinstance(value, (list, tuple)):
+            return [
+                Database._redact_detail(item, depth + 1)
+                for item in list(value)[:50]
+            ]
+        if isinstance(value, str):
+            if len(value) > AUDIT_PREVIEW_CHARS:
+                return value[:AUDIT_PREVIEW_CHARS] + "…"
+            return value
+        if isinstance(value, (int, float, bool)) or value is None:
+            return value
+        return str(value)[:AUDIT_PREVIEW_CHARS]
+
+    def _backfill_audit_chain(self, connection: sqlite3.Connection) -> None:
+        rows = connection.execute(
+            "SELECT * FROM audit_events ORDER BY id ASC"
+        ).fetchall()
+        previous = GENESIS_HASH
+        for row in rows:
+            payload = {
+                "id": int(row["id"]),
+                "created_at": float(row["created_at"]),
+                "event": str(row["event"]),
+                "action": str(row["action"]),
+                "status": str(row["status"]),
+                "actor": str(row["actor"]),
+                "permission": row["permission"],
+                "request_id": row["request_id"],
+                "session_id": row["session_id"],
+                "reason_code": row["reason_code"],
+                "evidence_json": row["evidence_json"],
+                "detail": row["detail"],
+            }
+            digest = self._audit_hash(payload, previous)
+            connection.execute(
+                "UPDATE audit_events SET prev_hash = ?, hash = ? WHERE id = ?",
+                (previous, digest, row["id"]),
+            )
+            previous = digest
+
+    def _backfill_approval_expiry(self, connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "UPDATE approvals SET risk = 'normal' WHERE risk IS NULL"
+        )
+        connection.execute(
+            "UPDATE approvals SET expires_at = created_at + ? "
+            "WHERE expires_at IS NULL",
+            (DEFAULT_APPROVAL_TTL_SECONDS,),
+        )
+
+    def _backfill_approval_action_hash(
+        self,
+        connection: sqlite3.Connection,
+    ) -> None:
+        rows = connection.execute(
+            "SELECT id, tool, arguments_hash, permission, risk FROM approvals "
+            "WHERE action_hash IS NULL"
+        ).fetchall()
+        for row in rows:
+            connection.execute(
+                "UPDATE approvals SET action_hash = ? WHERE id = ?",
+                (
+                    self.action_hash(
+                        row["tool"],
+                        row["arguments_hash"] or "",
+                        row["permission"],
+                        row["risk"] or "normal",
+                    ),
+                    row["id"],
+                ),
+            )
 
     # ------------------------------------------------------------------
     # sessions and messages
@@ -512,28 +753,58 @@ class Database:
         permission: str | None = None,
         request_id: str | None = None,
         session_id: str | None = None,
+        reason_code: str | None = None,
+        evidence: Any = None,
         detail: Any = None,
     ) -> int:
+        """Append one audit event and link it to the previous row's hash.
+
+        The write transaction starts before the previous hash is read, so two
+        processes cannot extend the same chain from the same parent.
+        """
         self.initialize()
+        created_at = time.time()
         payload: str | None = None
         if detail is not None:
-            try:
-                payload = json.dumps(detail, ensure_ascii=False, default=str)
-            except (TypeError, ValueError):
-                payload = json.dumps({"detail": str(detail)}, ensure_ascii=False)
-            if len(payload) > 4000:
-                payload = payload[:4000] + "…"
+            payload = json.dumps(
+                self._redact_detail(detail),
+                ensure_ascii=False,
+                default=str,
+            )
+            if len(payload) > AUDIT_DETAIL_CHARS:
+                payload = json.dumps(
+                    {
+                        "truncated": True,
+                        "preview": payload[: AUDIT_DETAIL_CHARS - 64],
+                    },
+                    ensure_ascii=False,
+                )
+        evidence_payload: str | None = None
+        if evidence is not None:
+            evidence_payload = json.dumps(
+                self._redact_detail(evidence),
+                ensure_ascii=False,
+                default=str,
+            )
+            if len(evidence_payload) > AUDIT_DETAIL_CHARS:
+                evidence_payload = evidence_payload[:AUDIT_DETAIL_CHARS] + "…"
 
         with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            last = connection.execute(
+                "SELECT hash FROM audit_events ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(last["hash"] or GENESIS_HASH) if last else GENESIS_HASH
             cursor = connection.execute(
                 """
                 INSERT INTO audit_events
                     (created_at, event, action, status, actor,
-                     permission, request_id, session_id, detail)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     permission, request_id, session_id,
+                     reason_code, evidence_json, prev_hash, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    time.time(),
+                    created_at,
                     str(event),
                     str(action),
                     str(status),
@@ -541,10 +812,94 @@ class Database:
                     permission,
                     request_id,
                     session_id,
+                    reason_code,
+                    evidence_payload,
+                    prev_hash,
                     payload,
                 ),
             )
-            return int(cursor.lastrowid or 0)
+            row_id = int(cursor.lastrowid or 0)
+            digest = self._audit_hash(
+                {
+                    "id": row_id,
+                    "created_at": created_at,
+                    "event": str(event),
+                    "action": str(action),
+                    "status": str(status),
+                    "actor": str(actor),
+                    "permission": permission,
+                    "request_id": request_id,
+                    "session_id": session_id,
+                    "reason_code": reason_code,
+                    "evidence_json": evidence_payload,
+                    "detail": payload,
+                },
+                prev_hash,
+            )
+            connection.execute(
+                "UPDATE audit_events SET hash = ? WHERE id = ?",
+                (digest, row_id),
+            )
+            return row_id
+
+    def verify_audit_chain(self) -> dict[str, Any]:
+        """Recompute the audit chain and report the first broken row.
+
+        The chain proves tampering with a stored row.  It cannot prove that a
+        later row was deleted, because there is no external anchor.
+        """
+        self.initialize()
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM audit_events ORDER BY id ASC"
+            ).fetchall()
+
+        previous = GENESIS_HASH
+        checked = 0
+        for row in rows:
+            if not row["hash"]:
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "first_bad_id": row["id"],
+                    "reason": "missing_hash",
+                }
+            if str(row["prev_hash"] or "") != previous:
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "first_bad_id": row["id"],
+                    "reason": "prev_hash",
+                }
+            payload = {
+                "id": int(row["id"]),
+                "created_at": float(row["created_at"]),
+                "event": str(row["event"]),
+                "action": str(row["action"]),
+                "status": str(row["status"]),
+                "actor": str(row["actor"]),
+                "permission": row["permission"],
+                "request_id": row["request_id"],
+                "session_id": row["session_id"],
+                "reason_code": row["reason_code"],
+                "evidence_json": row["evidence_json"],
+                "detail": row["detail"],
+            }
+            if self._audit_hash(payload, previous) != row["hash"]:
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "first_bad_id": row["id"],
+                    "reason": "hash",
+                }
+            previous = str(row["hash"])
+            checked += 1
+        return {
+            "ok": True,
+            "checked": checked,
+            "first_bad_id": None,
+            "reason": None,
+        }
 
     def list_audit(
         self,
@@ -574,6 +929,12 @@ class Database:
                     detail = json.loads(detail)
                 except (TypeError, ValueError):
                     pass
+            evidence: Any = row["evidence_json"]
+            if evidence:
+                try:
+                    evidence = json.loads(evidence)
+                except (TypeError, ValueError):
+                    pass
             events.append(
                 {
                     "id": row["id"],
@@ -585,6 +946,10 @@ class Database:
                     "permission": row["permission"],
                     "request_id": row["request_id"],
                     "session_id": row["session_id"],
+                    "reason_code": row["reason_code"],
+                    "evidence": evidence,
+                    "prev_hash": row["prev_hash"],
+                    "hash": row["hash"],
                     "detail": detail,
                 }
             )
@@ -613,11 +978,15 @@ class Database:
             "tool": row["tool"],
             "arguments": decode(row["arguments"]) or {},
             "arguments_hash": row["arguments_hash"],
+            "action_hash": row["action_hash"],
             "permission": row["permission"],
             "request_id": row["request_id"],
             "question": row["question"],
             "state": decode(row["state"]),
             "result": decode(row["result"]),
+            "risk": row["risk"] or "normal",
+            "expires_at": row["expires_at"],
+            "consumed_at": row["consumed_at"],
         }
 
     def create_approval(
@@ -630,18 +999,39 @@ class Database:
         request_id: str | None = None,
         question: str | None = None,
         state: Any = None,
+        risk: str | None = None,
+        ttl_seconds: int | None = None,
     ) -> str:
         self.initialize()
         approval_id = uuid.uuid4().hex
         now = time.time()
+        permission_name = str(permission or "").strip().lower()
+        risk_value = str(
+            risk
+            or ("irreversible" if permission_name in {"act", "admin"} else "normal")
+        )
+        if ttl_seconds is None:
+            ttl_seconds = (
+                IRREVERSIBLE_APPROVAL_TTL_SECONDS
+                if risk_value == "irreversible"
+                else DEFAULT_APPROVAL_TTL_SECONDS
+            )
+        expires_at = now + max(1, int(ttl_seconds))
+        arguments_digest = self.arguments_hash(arguments)
+        action_digest = self.action_hash(
+            tool,
+            arguments_digest,
+            permission,
+            risk_value,
+        )
         with self._lock, self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO approvals
                     (id, created_at, updated_at, status, session_id, tool,
-                     arguments, arguments_hash, permission, request_id, question,
-                     state)
-                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+                     arguments, arguments_hash, action_hash, permission,
+                     request_id, question, state, risk, expires_at)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -650,11 +1040,14 @@ class Database:
                     session_id,
                     str(tool),
                     json.dumps(arguments, ensure_ascii=False, default=str),
-                    self.arguments_hash(arguments),
+                    arguments_digest,
+                    action_digest,
                     permission,
                     request_id,
                     question,
                     json.dumps(state, ensure_ascii=False, default=str) if state is not None else None,
+                    risk_value,
+                    expires_at,
                 ),
             )
         return approval_id
@@ -693,17 +1086,35 @@ class Database:
         """Atomically move a pending approval to approved/denied.
 
         Returns the updated row, or ``None`` when the approval was already
-        decided, expired, or never existed.
+        decided, expired, or never existed.  Expiry is part of the update, so
+        a stale row can never win a race with the clock.
         """
         self.initialize()
         status = "approved" if approve else "denied"
+        now = time.time()
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
-                "UPDATE approvals SET status = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'pending'",
-                (status, time.time(), str(approval_id)),
+                "UPDATE approvals SET status = ?, updated_at = ?, consumed_at = ? "
+                "WHERE id = ? AND status = 'pending' "
+                "AND (expires_at IS NULL OR expires_at > ?)",
+                (status, now, now, str(approval_id), now),
             )
             if not cursor.rowcount:
+                row = connection.execute(
+                    "SELECT status, expires_at FROM approvals WHERE id = ?",
+                    (str(approval_id),),
+                ).fetchone()
+                if (
+                    row is not None
+                    and row["status"] == "pending"
+                    and row["expires_at"] is not None
+                    and float(row["expires_at"]) <= now
+                ):
+                    connection.execute(
+                        "UPDATE approvals SET status = 'expired', updated_at = ? "
+                        "WHERE id = ? AND status = 'pending'",
+                        (now, str(approval_id)),
+                    )
                 return None
         return self.get_approval(approval_id)
 
@@ -732,12 +1143,15 @@ class Database:
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
     ) -> int:
         self.initialize()
-        cutoff = time.time() - max(60, int(ttl_seconds))
+        now = time.time()
+        cutoff = now - max(60, int(ttl_seconds))
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
                 "UPDATE approvals SET status = 'expired', updated_at = ? "
-                "WHERE status = 'pending' AND created_at < ?",
-                (time.time(), cutoff),
+                "WHERE status = 'pending' AND ("
+                "(expires_at IS NOT NULL AND expires_at <= ?) OR "
+                "(expires_at IS NULL AND created_at < ?))",
+                (now, now, cutoff),
             )
             return int(cursor.rowcount or 0)
 

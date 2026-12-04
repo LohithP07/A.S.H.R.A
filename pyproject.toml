@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ashra"
-version = "0.9.0"
+version = "0.9.1"
 description = "A.S.H.R.A - a local-first, note-grounded personal assistant"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,6 +31,7 @@ dev = ["pytest>=8.0", "httpx>=0.27", "mcp>=1.0"]
 ashra-server = "server:main"
 ashra-mcp-filesystem = "ashra.mcp_server:main"
 ashra-vault = "ashra.credentials:main"
+ashra-control = "ashra.control:main"
 
 [tool.setuptools]
 packages = ["ashra", "ashra.agents", "ashra.connectors", "ashra.integrations"]
